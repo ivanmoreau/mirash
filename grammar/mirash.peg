@@ -1,0 +1,633 @@
+{
+package parser
+
+import (
+	"strconv"
+	"strings"
+	"github.com/ivanmolinarebolledo/mirash/ast"
+)
+
+// helper to convert interface{} slices
+func toSlice(v any) []any {
+	if v == nil {
+		return nil
+	}
+	return v.([]any)
+}
+
+func pos(c *current) ast.Position {
+	return ast.Position{
+		Line:   c.pos.line,
+		Col:    c.pos.col,
+		Offset: c.pos.offset,
+	}
+}
+
+}
+
+// ─── Top-level ───────────────────────────────────────────
+
+Program <- _ ';'* _ decls:TopDecl* EOF {
+	ds := toSlice(decls)
+	result := &ast.Program{}
+	for _, d := range ds {
+		result.Decls = append(result.Decls, ast.TopDecl{Node: d.(ast.Node)})
+	}
+	return result, nil
+}
+
+TopDecl <- d:(ModuleDecl / ImportDecl / FixityDecl / DataDecl / ClassDecl / InstanceDecl / Def / TopExpr) _ ';'? _ {
+	return d, nil
+}
+
+TopExpr <- e:Expr {
+	return &ast.TopExpr{Position: pos(c), Expr: e.(ast.Expr)}, nil
+}
+
+// ─── Module declaration ─────────────────────────────────
+
+ModuleDecl <- "module" __ path:ModulePath exports:ExportList? {
+	p := path.([]string)
+	var exp []string
+	if exports != nil {
+		exp = exports.([]string)
+	}
+	return &ast.ModuleDecl{Position: pos(c), Path: p, Exports: exp}, nil
+}
+
+ExportList <- _ '(' _ first:ExportItem rest:(_ ',' _ ExportItem)* _ ')' {
+	items := []string{first.(string)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		items = append(items, parts[3].(string))
+	}
+	return items, nil
+}
+
+ExportItem <- Ident / Constructor / '(' op:MixfixOpName ')' {
+	return op, nil
+}
+
+// ─── Import declaration ─────────────────────────────────
+
+ImportDecl <- "import" __ qual:("qualified" __)? path:ModulePath alias:(_ "as" __ Constructor)? items:ImportItemList? {
+	p := path.([]string)
+	decl := &ast.ImportDecl{Position: pos(c), Path: p}
+	if qual != nil {
+		decl.Qualified = true
+	}
+	if alias != nil {
+		parts := toSlice(alias)
+		decl.Alias = parts[3].(string)
+	}
+	if items != nil {
+		decl.Items = items.([]string)
+	}
+	return decl, nil
+}
+
+ImportItemList <- _ '(' _ first:ImportItem rest:(_ ',' _ ImportItem)* _ ')' {
+	items := []string{first.(string)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		items = append(items, parts[3].(string))
+	}
+	return items, nil
+}
+
+ImportItem <- Ident / Constructor / '(' op:MixfixOpName ')' {
+	return op, nil
+}
+
+ModulePath <- first:Constructor rest:('.' Constructor)* {
+	parts := []string{first.(string)}
+	for _, r := range toSlice(rest) {
+		rs := toSlice(r)
+		parts = append(parts, rs[1].(string))
+	}
+	return parts, nil
+}
+
+// ─── Fixity declaration ─────────────────────────────────
+
+FixityDecl <- fix:FixityKind __ prec:Digits __ first:MixfixOpName rest:(__ MixfixOpName)* {
+	ops := []string{first.(string)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		ops = append(ops, parts[1].(string))
+	}
+	p, _ := strconv.Atoi(prec.(string))
+	return &ast.FixityDecl{
+		Position:   pos(c),
+		Fixity:     fix.(ast.Fixity),
+		Precedence: p,
+		Operators:  ops,
+	}, nil
+}
+
+FixityKind <- "infixl" { return ast.InfixL, nil } /
+              "infixr" { return ast.InfixR, nil } /
+              "infix"  { return ast.InfixN, nil } /
+              "prefix" { return ast.Prefix, nil } /
+              "postfix" { return ast.Postfix, nil }
+
+MixfixOpName <- chars:([-a-zA-Z0-9+*/<>=!&|#$%^~?:.\\\\] / '_')+ {
+	parts := toSlice(chars)
+	var sb strings.Builder
+	for _, p := range parts {
+		sb.Write(p.([]byte))
+	}
+	return sb.String(), nil
+}
+
+// ─── Data declaration ───────────────────────────────────
+
+DataDecl <- "data" __ first:DataCon rest:(_ '|' _ DataCon)* {
+	cons := []ast.DataCon{first.(ast.DataCon)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		cons = append(cons, parts[3].(ast.DataCon))
+	}
+	return &ast.DataDecl{Position: pos(c), Constructors: cons}, nil
+}
+
+DataCon <- name:Constructor _ '{' _ fields:FieldDecl _ '}' {
+	return ast.DataCon{Position: pos(c), Name: name.(string), Fields: fields.([]string)}, nil
+} / name:Constructor holes:(_ '_')* {
+	arity := len(toSlice(holes))
+	return ast.DataCon{Position: pos(c), Name: name.(string), Arity: arity}, nil
+}
+
+FieldDecl <- first:Ident rest:(_ ',' _ Ident)* {
+	fields := []string{first.(string)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		fields = append(fields, parts[3].(string))
+	}
+	return fields, nil
+}
+
+// ─── Class declaration ──────────────────────────────────
+
+ClassDecl <- "class" __ name:(Ident / MixfixOpName) __ arity:Digits {
+	a, _ := strconv.Atoi(arity.(string))
+	return &ast.ClassDecl{Position: pos(c), Name: name.(string), Arity: a}, nil
+}
+
+// ─── Instance declaration ───────────────────────────────
+
+InstanceDecl <- "instance" __ name:(Ident / MixfixOpName) __ tag:DispatchTag __
+	"where" _ '{' _ defs:DefList _ '}' {
+	return &ast.InstanceDecl{
+		Position:    pos(c),
+		ClassName:   name.(string),
+		DispatchTag: tag.(string),
+		Defs:        defs.([]ast.Def),
+	}, nil
+}
+
+DispatchTag <- tag:("String" / "Number" / "Record" / "List" / "Stream" / Constructor) {
+	if b, ok := tag.([]byte); ok {
+		return string(b), nil
+	}
+	return tag, nil
+}
+
+// ─── Definitions ────────────────────────────────────────
+
+Def <- name:DefName _ params:(_ Pat)* _ rhs:Rhs wh:(_ WhereClause)? {
+	def := rhs.(*ast.Def)
+	def.Position = pos(c)
+	def.Name = name.(string)
+	ps := toSlice(params)
+	for _, p := range ps {
+		pair := toSlice(p)
+		def.Params = append(def.Params, pair[1].(ast.Pat))
+	}
+	if wh != nil {
+		parts := toSlice(wh)
+		def.WhereDefs = parts[1].([]ast.Def)
+	}
+	return def, nil
+}
+
+DefName <- Ident / MixfixOpName
+
+Rhs <- GuardedRhs / UnguardedRhs
+
+UnguardedRhs <- '=' _ e:Expr {
+	return &ast.Def{Body: e.(ast.Expr)}, nil
+}
+
+GuardedRhs <- guards:GuardedEq+ {
+	gs := toSlice(guards)
+	def := &ast.Def{}
+	for _, g := range gs {
+		def.Guards = append(def.Guards, g.(ast.Guard))
+	}
+	return def, nil
+}
+
+GuardedEq <- _ '|' _ cond:Expr _ '=' _ body:Expr {
+	return ast.Guard{Cond: cond.(ast.Expr), Body: body.(ast.Expr)}, nil
+}
+
+WhereClause <- "where" _ '{' _ defs:DefList _ '}' {
+	return defs, nil
+}
+
+DefList <- first:Def rest:(_ ';' _ Def)* {
+	defs := []ast.Def{*first.(*ast.Def)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		defs = append(defs, *parts[3].(*ast.Def))
+	}
+	return defs, nil
+}
+
+// ─── Patterns ───────────────────────────────────────────
+
+Pat <- PatAs / PatSimple
+
+PatAs <- name:Ident '@' pat:PatSimple {
+	return &ast.PatAs{Position: pos(c), Name: name.(string), Pat: pat.(ast.Pat)}, nil
+}
+
+PatSimple <- PatWild / PatList / PatParen / PatConApp / PatLit / PatVar
+
+PatWild <- "_" !IdentTail {
+	return &ast.PatWild{Position: pos(c)}, nil
+}
+
+PatVar <- name:Ident {
+	return &ast.PatVar{Position: pos(c), Name: name.(string)}, nil
+}
+
+PatLit <- lit:Literal {
+	return &ast.PatLit{Position: pos(c), Value: lit}, nil
+}
+
+PatConApp <- name:Constructor args:(_ PatSimple)* {
+	as := toSlice(args)
+	pats := make([]ast.Pat, len(as))
+	for i, a := range as {
+		pair := toSlice(a)
+		pats[i] = pair[1].(ast.Pat)
+	}
+	return &ast.PatCon{Position: pos(c), Name: name.(string), Args: pats}, nil
+}
+
+PatList <- '[' _ elems:PatListElems? _ ']' {
+	var pats []ast.Pat
+	if elems != nil {
+		pats = elems.([]ast.Pat)
+	}
+	return &ast.PatList{Position: pos(c), Elems: pats}, nil
+}
+
+PatListElems <- first:Pat rest:(_ ',' _ Pat)* {
+	pats := []ast.Pat{first.(ast.Pat)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		pats = append(pats, parts[3].(ast.Pat))
+	}
+	return pats, nil
+}
+
+PatParen <- '(' _ pat:Pat _ ')' {
+	return pat, nil
+}
+
+// ─── Expressions ────────────────────────────────────────
+
+Expr <- Lambda / LetExpr / CaseExpr / ExprAtomSeq
+
+Lambda <- '\\' _ first:Pat rest:(_ Pat)* _ "->" _ body:Expr {
+	pats := []ast.Pat{first.(ast.Pat)}
+	for _, r := range toSlice(rest) {
+		pair := toSlice(r)
+		pats = append(pats, pair[1].(ast.Pat))
+	}
+	// Build nested lambdas from right
+	var result ast.Expr = body.(ast.Expr)
+	for i := len(pats) - 1; i >= 0; i-- {
+		result = &ast.Lam{Position: pos(c), Param: pats[i], Body: result}
+	}
+	return result, nil
+}
+
+LetExpr <- "let" _ '{' _ defs:DefList _ '}' _ "in" _ body:Expr {
+	ds := defs.([]ast.Def)
+	return &ast.Let{Position: pos(c), Defs: ds, Body: body.(ast.Expr)}, nil
+}
+
+CaseExpr <- "case" __ scrut:Expr __ "of" _ '{' _ alts:AltList _ '}' {
+	return &ast.Case{Position: pos(c), Scrutinee: scrut.(ast.Expr), Alts: alts.([]ast.Alt)}, nil
+}
+
+AltList <- first:Alt rest:(_ ';' _ Alt)* {
+	alts := []ast.Alt{first.(ast.Alt)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		alts = append(alts, parts[3].(ast.Alt))
+	}
+	return alts, nil
+}
+
+Alt <- pat:Pat _ guards:AltGuards {
+	a := guards.(ast.Alt)
+	a.Position = pos(c)
+	a.Pat = pat.(ast.Pat)
+	return a, nil
+} / pat:Pat _ "->" _ body:Expr {
+	return ast.Alt{Position: pos(c), Pat: pat.(ast.Pat), Body: body.(ast.Expr)}, nil
+}
+
+AltGuards <- gs:AltGuard+ {
+	glist := toSlice(gs)
+	alt := ast.Alt{}
+	for _, g := range glist {
+		alt.Guards = append(alt.Guards, g.(ast.Guard))
+	}
+	return alt, nil
+}
+
+AltGuard <- '|' _ cond:Expr _ "->" _ body:Expr _ {
+	return ast.Guard{Cond: cond.(ast.Expr), Body: body.(ast.Expr)}, nil
+}
+
+// Flat expression-atom sequence (for Pratt parser to resolve later)
+ExprAtomSeq <- first:ExprAtom rest:(_ ExprAtom)+ {
+	atoms := []ast.ExprAtom{first.(ast.ExprAtom)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		atoms = append(atoms, parts[1].(ast.ExprAtom))
+	}
+	return &ast.ExprAtomSeq{Position: pos(c), Atoms: atoms}, nil
+} / single:ExprAtom {
+	// Single atom: unwrap to the inner expression if it's an AtomExpr
+	atom := single.(ast.ExprAtom)
+	if ae, ok := atom.(*ast.AtomExpr); ok {
+		return ae.Expr, nil
+	}
+	// Single name-part or stream-arg stays as ExprAtomSeq
+	return &ast.ExprAtomSeq{Position: pos(c), Atoms: []ast.ExprAtom{atom}}, nil
+}
+
+ExprAtom <- StreamArgAtom / AtomExpr / NamePartAtom / AlphaNamePart
+
+StreamArgAtom <- '@' atom:Atom {
+	return &ast.StreamArgAtom{Position: pos(c), Arg: atom.(ast.Expr)}, nil
+}
+
+AtomExpr <- atom:Atom {
+	return &ast.AtomExpr{Position: pos(c), Expr: atom.(ast.Expr)}, nil
+}
+
+NamePartAtom <- !ReservedWord part:NamePart {
+	return &ast.NamePartAtom{Position: pos(c), Part: part.(string)}, nil
+}
+
+// AlphaNamePart matches identifier-like tokens that can be mixfix operator parts
+// (e.g., "if", "then", "else"). Must not match structural keywords.
+AlphaNamePart <- !StructuralKeyword part:AlphaIdent {
+	return &ast.NamePartAtom{Position: pos(c), Part: part.(string)}, nil
+}
+
+AlphaIdent <- [a-z] [a-zA-Z0-9'_]* {
+	return string(c.text), nil
+}
+
+StructuralKeyword <- ("let" / "in" / "case" / "of" / "where" / "do" /
+                      "data" / "class" / "instance" /
+                      "module" / "import" / "qualified" / "as" /
+                      "infixl" / "infixr" / "infix" / "prefix" / "postfix") !IdentTail
+
+NamePart <- !".." chars:[-+*/<>=!&|#$%^~?:\\\\]+ {
+	bs := toSlice(chars)
+	var sb strings.Builder
+	for _, b := range bs {
+		sb.Write(b.([]byte))
+	}
+	return sb.String(), nil
+}
+
+// ─── Atoms ──────────────────────────────────────────────
+
+Atom <- DoExprAtom / LetExpr / CaseExpr / Lambda / ParenExpr / ListExpr / RecordLitExpr / NumberLit / StringLit / ConstructorAtom / IdentAtom
+
+ParenExpr <- '(' _ e:Expr _ ')' {
+	return e, nil
+}
+
+IdentAtom <- !ReservedWord name:Ident {
+	return &ast.Var{Position: pos(c), Name: name.(string)}, nil
+}
+
+ConstructorAtom <- name:Constructor {
+	return &ast.Con{Position: pos(c), Name: name.(string)}, nil
+}
+
+// ─── List expressions ───────────────────────────────────
+
+ListExpr <- ListComp / ListRange / ListLit / EmptyList
+
+EmptyList <- '[' _ ']' {
+	return &ast.ListLit{Position: pos(c)}, nil
+}
+
+ListLit <- '[' _ first:Expr rest:(_ ',' _ Expr)* _ ']' {
+	elems := []ast.Expr{first.(ast.Expr)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		elems = append(elems, parts[3].(ast.Expr))
+	}
+	return &ast.ListLit{Position: pos(c), Elems: elems}, nil
+}
+
+ListRange <- '[' _ from:Expr _ ".." _ to:Expr? _ ']' {
+	lr := &ast.ListRange{Position: pos(c), From: from.(ast.Expr)}
+	if to != nil {
+		lr.To = to.(ast.Expr)
+	}
+	return lr, nil
+}
+
+ListComp <- '[' _ body:Expr _ '|' _ quals:QualList _ ']' {
+	return &ast.ListComp{Position: pos(c), Body: body.(ast.Expr), Quals: quals.([]ast.Qual)}, nil
+}
+
+QualList <- first:Qual rest:(_ ',' _ Qual)* {
+	qs := []ast.Qual{first.(ast.Qual)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		qs = append(qs, parts[3].(ast.Qual))
+	}
+	return qs, nil
+}
+
+Qual <- pat:Pat _ "<-" _ e:Expr {
+	return ast.Qual{Pat: pat.(ast.Pat), Expr: e.(ast.Expr)}, nil
+} / e:Expr {
+	return ast.Qual{Expr: e.(ast.Expr)}, nil
+}
+
+// ─── Record literal ─────────────────────────────────────
+
+RecordLitExpr <- '{' _ fields:FieldAssignList? _ '}' {
+	var fas []ast.FieldAssign
+	if fields != nil {
+		fas = fields.([]ast.FieldAssign)
+	}
+	return &ast.RecordLit{Position: pos(c), Fields: fas}, nil
+}
+
+FieldAssignList <- first:FieldAssignExpr rest:(_ ',' _ FieldAssignExpr)* {
+	fas := []ast.FieldAssign{first.(ast.FieldAssign)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		fas = append(fas, parts[3].(ast.FieldAssign))
+	}
+	return fas, nil
+}
+
+FieldAssignExpr <- name:Ident _ '=' _ val:Expr {
+	return ast.FieldAssign{Name: name.(string), Val: val.(ast.Expr)}, nil
+}
+
+// ─── Do expression ──────────────────────────────────────
+
+DoExprAtom <- "do" _ '{' _ stmts:DoStmtList _ '}' {
+	return &ast.DoExpr{Position: pos(c), Stmts: stmts.([]ast.DoStmt)}, nil
+}
+
+DoStmtList <- first:DoStmt rest:(_ ';' _ DoStmt)* {
+	stmts := []ast.DoStmt{first.(ast.DoStmt)}
+	for _, r := range toSlice(rest) {
+		parts := toSlice(r)
+		stmts = append(stmts, parts[3].(ast.DoStmt))
+	}
+	return stmts, nil
+}
+
+DoStmt <- DoStmtBind / DoStmtLet / DoStmtExpr
+
+DoStmtBind <- pat:Pat _ "<-" _ e:Expr {
+	return ast.DoStmt{Position: pos(c), Pat: pat.(ast.Pat), Expr: e.(ast.Expr)}, nil
+}
+
+DoStmtLet <- "let" _ '{' _ defs:DefList _ '}' {
+	ds := defs.([]ast.Def)
+	return ast.DoStmt{Position: pos(c), Defs: ds}, nil
+}
+
+DoStmtExpr <- e:Expr {
+	return ast.DoStmt{Position: pos(c), Expr: e.(ast.Expr)}, nil
+}
+
+// ─── Literals ───────────────────────────────────────────
+
+Literal <- NumberLitVal / StringLitVal
+
+NumberLitVal <- n:NumberRaw {
+	return n, nil
+}
+
+NumberLit <- n:NumberRaw {
+	return &ast.Lit{Position: pos(c), Value: n}, nil
+}
+
+NumberRaw <- '-'? [0-9]+ ('.' [0-9]+)? {
+	f, err := strconv.ParseFloat(string(c.text), 64)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+StringLitVal <- s:StringRaw {
+	return s, nil
+}
+
+StringLit <- s:StringRaw {
+	return &ast.Lit{Position: pos(c), Value: s}, nil
+}
+
+StringRaw <- MultilineString / SimpleString
+
+SimpleString <- '"' chars:StringChar* '"' {
+	bs := toSlice(chars)
+	var sb strings.Builder
+	for _, b := range bs {
+		sb.WriteString(b.(string))
+	}
+	return sb.String(), nil
+}
+
+StringChar <- '\\' esc:. {
+	ch := esc.([]byte)
+	switch ch[0] {
+	case 'n':
+		return "\n", nil
+	case 't':
+		return "\t", nil
+	case 'r':
+		return "\r", nil
+	case '\\':
+		return "\\", nil
+	case '"':
+		return "\"", nil
+	case '/':
+		return "/", nil
+	default:
+		return "\\" + string(ch), nil
+	}
+} / plain:[^"\\] {
+	return string(plain.([]byte)), nil
+}
+
+MultilineString <- `"""` chars:(! `"""` .)* `"""` {
+	bs := toSlice(chars)
+	var sb strings.Builder
+	for _, b := range bs {
+		pair := toSlice(b)
+		sb.Write(pair[1].([]byte))
+	}
+	return sb.String(), nil
+}
+
+// ─── Identifiers & Constructors ─────────────────────────
+
+Ident <- !ReservedWord [a-z] [a-zA-Z0-9'_]* {
+	return string(c.text), nil
+}
+
+IdentTail <- [a-zA-Z0-9'_]
+
+Constructor <- [A-Z] [a-zA-Z0-9']* {
+	return string(c.text), nil
+}
+
+Digits <- [0-9]+ {
+	return string(c.text), nil
+}
+
+ReservedWord <- ("module" / "import" / "qualified" / "as" /
+                 "where" / "let" / "in" / "case" / "of" /
+                 "data" / "class" / "instance" /
+                 "infixl" / "infixr" / "infix" / "prefix" / "postfix" /
+                 "do") !IdentTail
+
+// ─── Whitespace & Comments ──────────────────────────────
+
+_ "whitespace" <- ([ \t\r\n] / Comment)*
+
+__ "mandatory whitespace" <- ([ \t\r\n] / Comment)+
+
+Comment <- LineComment / BlockComment
+
+LineComment <- "--" [^\n]* ('\n' / EOF)
+
+BlockComment <- "{-" (BlockComment / !"-}" .)* "-}"
+
+EOF <- !.
